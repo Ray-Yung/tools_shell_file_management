@@ -1,0 +1,24 @@
+# Ignore compiled binaries
+*.out
+
+# Ignore all test prefix
+test*
+
+# Ignore temporary files
+*.tmp
+*.log
+temp/
+
+# Ignore editor/IDE specific files
+.vscode/
+.idea/
+*~
+# Ignore history files
+.bash_history
+.zsh_history
+
+# Ignore specific data files
+data.csv
+
+# MacOS file
+.DS_Store

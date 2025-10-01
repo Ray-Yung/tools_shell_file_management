@@ -1,0 +1,337 @@
+#!/bin/bash
+
+# 檔案時間整理器 - 根據創建時間將檔案分類到年月資料夾
+# Author: Claude Assistant
+# Version: 1.0
+SCRIPT_DIR="$(cd "$(dirname $(dirname "${BASH_SOURCE[0]}"))" && pwd)"
+source $SCRIPT_DIR/common.sh
+source $SCRIPT_DIR/smb.sh
+
+# 獲取檔案創建時間（跨平台）
+get_file_creation_time() {
+    local file="$1"
+    
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        # macOS
+        stat -f "%SB" -t "%Y-%m" "$file" 2>/dev/null
+    elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
+        # Linux - 使用修改時間作為創建時間（Linux 不直接支援創建時間）
+        stat -c "%Y" "$file" 2>/dev/null | xargs -I {} date -d "@{}" "+%Y-%m"
+    else
+        # 其他系統，嘗試使用修改時間
+        date -r "$file" "+%Y-%m" 2>/dev/null
+    fi
+}
+
+# 驗證路徑
+validate_path() {
+    local path="$1"
+    
+    if [[ ! -d "$path" ]]; then
+        echo -e "${RED}錯誤: 路徑 '$path' 不存在或不是資料夾${NC}"
+        return 1
+    fi
+    
+    if [[ ! -r "$path" ]]; then
+        echo -e "${RED}錯誤: 沒有讀取權限 '$path'${NC}"
+        return 1
+    fi
+    
+    return 0
+}
+
+# 統計檔案
+count_files() {
+    local source_dir="$1"
+    find "$source_dir" -type f | wc -l
+}
+
+# 處理單個檔案
+process_file() {
+    local file="$1"
+    local target_dir="$2"
+    local mode="$3"
+    local filename=$(basename "$file")
+    
+    # 獲取檔案創建時間
+    local creation_time=$(get_file_creation_time "$file")
+    
+    if [[ -z "$creation_time" ]]; then
+        echo -e "${RED}⚠️  無法獲取檔案時間: $filename${NC}"
+        return 1
+    fi
+    
+    # 創建目標年月資料夾
+    local year_month_dir="$target_dir/$creation_time"
+    
+    if [[ ! -d "$year_month_dir" ]]; then
+        mkdir -p "$year_month_dir"
+        if [[ $? -eq 0 ]]; then
+            echo -e "${GREEN}📁 創建資料夾: $creation_time${NC}"
+        else
+            echo -e "${RED}❌ 無法創建資料夾: $year_month_dir${NC}"
+            return 1
+        fi
+    fi
+    
+    # 執行檔案操作
+    local target_file="$year_month_dir/$filename"
+    
+    # 檢查目標檔案是否已存在
+    if [[ -f "$target_file" ]]; then
+        local counter=1
+        local name_without_ext="${filename%.*}"
+        local extension="${filename##*.}"
+        
+        # 如果沒有副檔名
+        if [[ "$name_without_ext" == "$extension" ]]; then
+            extension=""
+        else
+            extension=".$extension"
+        fi
+        
+        # 尋找可用的檔名
+        while [[ -f "$year_month_dir/${name_without_ext}_${counter}${extension}" ]]; do
+            ((counter++))
+        done
+        target_file="$year_month_dir/${name_without_ext}_${counter}${extension}"
+        filename="${name_without_ext}_${counter}${extension}"
+    fi
+    
+    if [[ "$mode" == "move" ]]; then
+        mv "$file" "$target_file"
+        local action="移動"
+        local symbol="➡️"
+    else
+        cp "$file" "$target_file"
+        local action="複製"
+        local symbol="📋"
+    fi
+    
+    if [[ $? -eq 0 ]]; then
+        echo -e "${GREEN}$symbol $action: $filename → $creation_time/${NC}"
+        return 0
+    else
+        echo -e "${RED}❌ ${action}失敗: $filename${NC}"
+        return 1
+    fi
+}
+
+# 主要處理函數
+organize_files() {
+    local source_dir="$1"
+    local mode="$2"
+    
+    echo -e "${BLUE}🔍 掃描檔案中...${NC}"
+    
+    local total_files=$(count_files "$source_dir")
+    
+    if [[ $total_files -eq 0 ]]; then
+        echo -e "${YELLOW}📭 在指定路徑中沒有找到任何檔案${NC}"
+        return 0
+    fi
+    
+    echo -e "${BLUE}📊 找到 $total_files 個檔案${NC}"
+    echo ""
+    
+    # 詢問確認
+    local action_text="複製"
+    [[ "$mode" == "move" ]] && action_text="移動"
+    
+    echo -e "${YELLOW}⚠️  即將 $action_text $total_files 個檔案到年月資料夾中${NC}"
+    read -p "確定要繼續嗎？ (y/N): " confirm
+    
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}操作已取消${NC}"
+        return 0
+    fi
+    
+    echo ""
+    echo -e "${BLUE}🚀 開始處理檔案...${NC}"
+    echo ""
+    
+    local processed=0
+    local succeeded=0
+    local failed=0
+    
+    # 創建臨時檔案列表
+    local temp_file_list=$(mktemp)
+    find "$source_dir" -maxdepth 1 -type f > "$temp_file_list"
+    
+    # 處理所有檔案
+    while IFS= read -r file; do
+        ((processed++))
+        
+        echo -e "${PURPLE}[${processed}/${total_files}]${NC} 處理中..."
+        
+        if process_file "$file" "$source_dir" "$mode"; then
+            ((succeeded++))
+        else
+            ((failed++))
+        fi
+        
+        echo ""
+    done < "$temp_file_list"
+    
+    # 清理臨時檔案
+    rm -f "$temp_file_list"
+    
+    # 顯示結果統計
+    echo -e "${CYAN}========================================${NC}"
+    echo -e "${CYAN}           處理結果統計               ${NC}"
+    echo -e "${CYAN}========================================${NC}"
+    echo -e "${GREEN}✅ 成功處理: $succeeded 個檔案${NC}"
+    [[ $failed -gt 0 ]] && echo -e "${RED}❌ 處理失敗: $failed 個檔案${NC}"
+    echo -e "${BLUE}📁 總共處理: $processed 個檔案${NC}"
+    echo ""
+}
+
+# 互動式主選單
+main_menu() {
+    while true; do
+        show_header
+        show_help
+        
+        echo -e "${PURPLE}請選擇操作:${NC}"
+        echo "  1) 整理檔案"
+        echo "  2) 顯示幫助"
+        echo "  3) 退出程式"
+        echo ""
+        read -p "請輸入選項 (1-3): " choice
+        
+        case $choice in
+            1)
+                echo ""
+                read -p "請輸入要整理的資料夾路徑: " source_path
+                # 去除路徑前後的空白和引號
+                source_path=$(echo "$source_path" | sed -E 's/^[[:space:]"'\'']+//;s/[[:space:]"'\'']+$//')
+
+                # 展開 ~ 符號
+                source_path="${source_path/#\~/$HOME}"
+
+                # echo -e "${YELLOW}展開 ~ 符號 source_path $source_path ${NC}"
+                # echo -e "${YELLOW}HOME $HOME ${NC}"
+
+                local mount_point=""
+                local original_path="$source_path"
+
+                if [[ "$source_path" =~ ^smb:// ]]; then
+                    # 處理 SMB 路徑
+                    local smb_result=$(handle_smb_path "$source_path")
+                    
+                    if [[ $? -eq 0 ]]; then
+                        echo -e "${YELLOW}smb_result $smb_result ${NC}"
+                        
+                        mount_point=$(echo "$smb_result" | grep "^MOUNT_POINT:" | cut -d: -f2)
+                        source_path=$(echo "$smb_result" | grep "^FINAL_PATH:" | cut -d: -f2)
+                        
+                        echo -e "${GREEN}mount_point: $mount_point${NC}"
+                        echo -e "${GREEN}使用掛載路徑: $source_path${NC}"
+                        
+                        # local lines=($smb_result)
+                        # mount_point="${lines[0]}"
+                        # source_path="${lines[1]}"
+                    else
+                        echo -e "${RED}SMB 路徑處理失敗${NC}"
+                        read -p "按 Enter 繼續..."
+                        continue
+                    fi
+                else
+                    # 處理本地路徑
+                    if ! validate_path "$source_path"; then
+                        read -p "按 Enter 繼續..."
+                        continue
+                    fi
+                fi
+                echo -e "${YELLOW}source_path $source_path ${NC}"
+                # 清理掛載點
+                [[ -n "$mount_point" ]] && cleanup_mount "$mount_point" && echo -e "${RED} 掛載點清理完成 ${NC}"
+                # exit 0
+                
+                echo ""
+                echo -e "${YELLOW}請選擇處理模式:${NC}"
+                echo "  1) 複製檔案 (保留原檔案)"
+                echo "  2) 移動檔案 (移除原檔案)"
+                echo ""
+                read -p "請選擇模式 (1-2): " mode_choice
+                
+                case $mode_choice in
+                    1) mode="copy" ;;
+                    2) mode="move" ;;
+                    *)
+                        echo -e "${RED}無效選項，使用預設複製模式${NC}"
+                        mode="copy"
+                        ;;
+                esac
+                
+                echo ""
+                organize_files "$source_path" "$mode"
+
+                # 清理掛載點
+                [[ -n "$mount_point" ]] && cleanup_mount "$mount_point"
+                
+                echo ""
+                read -p "按 Enter 繼續..."
+                ;;
+            2)
+                show_header
+                show_help
+                echo -e "${YELLOW}額外說明:${NC}"
+                echo "• 支援的系統: macOS, Linux"
+                echo "• 建議先使用複製模式測試"
+                echo "• 年月資料夾格式: YYYY-MM (例如: 2023-12)"
+                echo ""
+                read -p "按 Enter 繼續..."
+                ;;
+            3)
+                echo -e "${GREEN}感謝使用檔案時間整理器！${NC}"
+                exit 0
+                ;;
+            *)
+                echo -e "${RED}無效選項，請重新選擇${NC}"
+                sleep 2
+                ;;
+        esac
+    done
+}
+
+# 檢查依賴
+check_dependencies() {
+    local missing_deps=()
+    
+    command -v find >/dev/null 2>&1 || missing_deps+=("find")
+    command -v stat >/dev/null 2>&1 || missing_deps+=("stat")
+    command -v date >/dev/null 2>&1 || missing_deps+=("date")
+    
+    if [[ ${#missing_deps[@]} -gt 0 ]]; then
+        echo -e "${RED}錯誤: 缺少必要的系統工具: ${missing_deps[*]}${NC}"
+        exit 1
+    fi
+}
+
+# 主程式進入點
+main() {
+    # 檢查依賴
+    check_dependencies
+    
+    # 處理命令行參數
+    if [[ $# -gt 0 ]]; then
+        case "$1" in
+            -h|--help)
+                show_header
+                show_help
+                exit 0
+                ;;
+            -v|--version)
+                echo "檔案時間整理器 v1.0"
+                exit 0
+                ;;
+        esac
+    fi
+    
+    # 啟動互動式選單
+    main_menu
+}
+
+# 執行主程式
+main "$@"
